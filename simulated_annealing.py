@@ -18,6 +18,7 @@ DEFAULT_PARAMETERS = {
 }
 
 
+# STEP 0: Count assigned shifts for each day
 def _all_coverage_counts(schedule, data):
     counts = [dict() for _ in range(data["days"])]
     for row in schedule.values():
@@ -50,49 +51,36 @@ def _coverage_surplus(schedule, data):
 
 
 def generate_neighbor(schedule, problem_data, rng=None):
-    """Create a focused or general small change to a schedule.
-
-    Moves are intentionally allowed to temporarily violate non-fixed rules;
-    the shared evaluator penalizes these and SA decides whether to accept them.
-    Fixed days off and employee shift qualifications are respected.
-    """
+    """Create a nearby schedule using one of the available moves."""
     rng = rng or random.Random()
     neighbor = copy_schedule(schedule)
     employees = list(neighbor)
+    days = problem_data["days"]
     if not employees:
         return neighbor
 
     move = rng.random()
 
-    # 1) Fill a currently understaffed shift. This directly targets the largest
-    # soft penalty in Instance 2 (under-coverage).
-    if move < 0.10:
-        deficits = _coverage_deficits(neighbor, problem_data)
-        if deficits:
-            day, shift = rng.choice(deficits)
-            candidates = [emp for emp in employees
-                          if neighbor[emp][day] == OFF
-                          and shift in possible_values(problem_data, emp, day)]
-            if candidates:
-                emp = rng.choice(candidates)
-                neighbor[emp][day] = shift
+    # STEP 1: Move a shift to another available day
+    if move < 0.28:
+        emp = rng.choice(employees)
+        source_days = [d for d, value in enumerate(neighbor[emp]) if value != OFF]
+        target_days = [
+            d for d, value in enumerate(neighbor[emp])
+            if value == OFF and d not in problem_data["days_off"].get(emp, [])
+        ]
+        if source_days and target_days:
+            source = rng.choice(source_days)
+            target = rng.choice(target_days)
+            shift = neighbor[emp][source]
+            if shift in possible_values(problem_data, emp, target):
+                neighbor[emp][source] = OFF
+                neighbor[emp][target] = shift
                 return neighbor
 
-    # 2) Remove an assignment from an over-covered shift.
-    elif move < 0.12:
-        surplus = _coverage_surplus(neighbor, problem_data)
-        if surplus:
-            day, shift = rng.choice(surplus)
-            candidates = [emp for emp in employees if neighbor[emp][day] == shift]
-            if candidates:
-                emp = rng.choice(candidates)
-                neighbor[emp][day] = OFF
-                return neighbor
-
-    # 3) Swap two employees on the same day. Coverage is preserved, while
-    # assignments can move to employees with more suitable individual rules.
-    elif move < 0.32 and len(employees) > 1:
-        day = rng.randrange(problem_data["days"])
+    # STEP 2: Swap two employees on the same day
+    if move < 0.52 and len(employees) > 1:
+        day = rng.randrange(days)
         emp1, emp2 = rng.sample(employees, 2)
         value1, value2 = neighbor[emp1][day], neighbor[emp2][day]
         if (value2 in possible_values(problem_data, emp1, day)
@@ -101,16 +89,38 @@ def generate_neighbor(schedule, problem_data, rng=None):
             neighbor[emp1][day], neighbor[emp2][day] = value2, value1
             return neighbor
 
-    # 4) General assignment change, including turning a shift into a day off.
-    emp = rng.choice(employees)
-    day = rng.randrange(problem_data["days"])
-    choices = [v for v in possible_values(problem_data, emp, day)
-               if v != neighbor[emp][day]]
-    if choices:
-        neighbor[emp][day] = rng.choice(choices)
+    # STEP 3: Change one employee's assignment
+    if move < 0.72:
+        emp = rng.choice(employees)
+        day = rng.randrange(days)
+        choices = [
+            value for value in possible_values(problem_data, emp, day)
+            if value != neighbor[emp][day]
+        ]
+        if choices:
+            neighbor[emp][day] = rng.choice(choices)
+        return neighbor
+
+    # STEP 4: Exchange assignments across two days
+    if len(employees) > 1 and days > 1:
+        emp1, emp2 = rng.sample(employees, 2)
+        day1, day2 = rng.sample(range(days), 2)
+        value11, value21 = neighbor[emp1][day1], neighbor[emp2][day1]
+        value12, value22 = neighbor[emp1][day2], neighbor[emp2][day2]
+
+        valid = (
+            value21 in possible_values(problem_data, emp1, day1)
+            and value11 in possible_values(problem_data, emp2, day1)
+            and value22 in possible_values(problem_data, emp1, day2)
+            and value12 in possible_values(problem_data, emp2, day2)
+        )
+        if valid:
+            neighbor[emp1][day1], neighbor[emp2][day1] = value21, value11
+            neighbor[emp1][day2], neighbor[emp2][day2] = value22, value12
+
     return neighbor
 
-
+# STEP 4: Decide whether to accept a candidate schedule
 def acceptance_probability(current_fitness, candidate_fitness, temperature):
     delta = candidate_fitness - current_fitness
     if delta <= 0:
@@ -130,6 +140,7 @@ def _perturb(schedule, data, rng, count):
     return result
 
 
+# STEP 5: Run one Simulated Annealing search
 def _single_run(problem_data, evaluator, settings, rng, start_schedule=None):
     temperature = float(settings["initial_temperature"])
     cooling_rate = float(settings["cooling_rate"])
@@ -170,7 +181,7 @@ def _single_run(problem_data, evaluator, settings, rng, start_schedule=None):
         else:
             no_improvement += 1
 
-        # Keep history compact enough for the integration layer/UI.
+        # STEP 5: Save progress and cool down
         if (iteration + 1) % 100 == 0:
             history.append(best_fitness)
         temperature *= cooling_rate
@@ -188,13 +199,10 @@ def _single_run(problem_data, evaluator, settings, rng, start_schedule=None):
     }
 
 
+# STEP 6: Run all restarts and return the best result
 def run_algorithm(problem_data, fitness_function=None, parameters=None,
                   random_seed=None):
-    """Run SA and return the common project result format.
-
-    Compatible with: run_algorithm(problem_data, fitness_function,
-                                    parameters, random_seed=None)
-    """
+    """Run Simulated Annealing and return the project's standard result."""
     start_time = time.time()
     rng = random.Random(random_seed)
     settings = DEFAULT_PARAMETERS.copy()
@@ -216,8 +224,7 @@ def run_algorithm(problem_data, fitness_function=None, parameters=None,
     all_history = []
 
     for restart in range(int(settings["restarts"])):
-        # Each restart starts from the shared greedy baseline. Later restarts
-        # also receive a small random perturbation to explore another region.
+        # STEP 6: Start a new search from a greedy schedule
         start_schedule = greedy_schedule(problem_data)
         if restart > 0:
             start_schedule = _perturb(
@@ -248,7 +255,7 @@ if __name__ == "__main__":
     from fitness_function import evaluate_detailed
 
     data = load_problem()
-    result = run_algorithm(data, random_seed=42)
+    result = run_algorithm(data, random_seed=99)
     print("Algorithm:", result["algorithm_name"])
     print("Initial fitness:", result["initial_fitness"])
     print("Best fitness:", result["best_fitness"])
