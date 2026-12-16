@@ -2,264 +2,419 @@ import math
 import random
 import time
 
-from baseline import greedy_schedule
-from fitness_function import evaluate
-from problem_model import OFF, copy_schedule, possible_values
+import numpy as np
+
+from problem_model import OFF, possible_values, load_problem, print_schedule
+from fitness_function import evaluate, evaluate_detailed
 
 
 DEFAULT_PARAMETERS = {
-    "initial_temperature": 15000.0,
-    "cooling_rate": 0.9997,
-    "iterations": 80000,
+    "initial_temperature": 50.0,
+    "cooling_rate": 0.9995,
+    "iterations": 16000,
     "min_temperature": 0.01,
-    "max_iterations_without_improvement": 25000,
-    "restarts": 2,
+    "max_iterations_without_improvement": 12000,
+    "restarts": 3,
     "initial_perturbations": 0,
+    "max_patterns": 50000,
 }
 
 
-# STEP 0: Count assigned shifts for each day
-def _all_coverage_counts(schedule, data):
-    counts = [dict() for _ in range(data["days"])]
-    for row in schedule.values():
-        for day, shift in enumerate(row):
-            if shift != OFF:
-                counts[day][shift] = counts[day].get(shift, 0) + 1
-    return counts
+# STEP 0: Generate valid individual schedules
+def feasible_patterns(data, emp, slots, rng, limit):
+    rules = data["staff"][emp]
+    days = data["days"]
+    shifts = data["shifts"]
 
+    options = [possible_values(data, emp, day) for day in range(days)]
 
-def _coverage_deficits(schedule, data):
-    deficits = []
-    counts = _all_coverage_counts(schedule, data)
-    for day, shift, need, _under_weight, _over_weight in data["cover"]:
-        actual = counts[day].get(shift, 0)
-        missing = need - actual
-        if missing > 0:
-            deficits.extend([(day, shift)] * missing)
-    return deficits
+    for values in options:
+        rng.shuffle(values)
 
+    on_requests = {}
+    off_requests = {}
 
-def _coverage_surplus(schedule, data):
-    surplus = []
-    counts = _all_coverage_counts(schedule, data)
-    for day, shift, need, _under_weight, _over_weight in data["cover"]:
-        actual = counts[day].get(shift, 0)
-        extra = actual - need
-        if extra > 0:
-            surplus.extend([(day, shift)] * extra)
-    return surplus
+    for requests, target in (
+        (data["on_requests"], on_requests),
+        (data["off_requests"], off_requests),
+    ):
+        for employee, day, shift, weight in requests:
+            if employee == emp:
+                target[day, shift] = target.get((day, shift), 0) + weight
 
+    max_length = max(shift["length"] for shift in shifts.values())
+    counts = dict.fromkeys(shifts, 0)
+    row = []
+    patterns = []
 
-def generate_neighbor(schedule, problem_data, rng=None):
-    """Create a nearby schedule using one of the available moves."""
-    rng = rng or random.Random()
-    neighbor = copy_schedule(schedule)
-    employees = list(neighbor)
-    days = problem_data["days"]
-    if not employees:
-        return neighbor
+    def visit(day, minutes, run, worked_weekends):
+        if len(patterns) >= limit:
+            return
 
-    move = rng.random()
+        if minutes + (days - day) * max_length < rules["min_minutes"]:
+            return
 
-    # STEP 1: Move a shift to another available day
-    if move < 0.28:
-        emp = rng.choice(employees)
-        source_days = [d for d, value in enumerate(neighbor[emp]) if value != OFF]
-        target_days = [
-            d for d, value in enumerate(neighbor[emp])
-            if value == OFF and d not in problem_data["days_off"].get(emp, [])
-        ]
-        if source_days and target_days:
-            source = rng.choice(source_days)
-            target = rng.choice(target_days)
-            shift = neighbor[emp][source]
-            if shift in possible_values(problem_data, emp, target):
-                neighbor[emp][source] = OFF
-                neighbor[emp][target] = shift
-                return neighbor
+        if day == days:
+            # Check the employee's minimum working minutes.
+            if minutes < rules["min_minutes"]:
+                return
 
-    # STEP 2: Swap two employees on the same day
-    if move < 0.52 and len(employees) > 1:
-        day = rng.randrange(days)
-        emp1, emp2 = rng.sample(employees, 2)
-        value1, value2 = neighbor[emp1][day], neighbor[emp2][day]
-        if (value2 in possible_values(problem_data, emp1, day)
-                and value1 in possible_values(problem_data, emp2, day)
-                and value1 != value2):
-            neighbor[emp1][day], neighbor[emp2][day] = value2, value1
-            return neighbor
-
-    # STEP 3: Change one employee's assignment
-    if move < 0.72:
-        emp = rng.choice(employees)
-        day = rng.randrange(days)
-        choices = [
-            value for value in possible_values(problem_data, emp, day)
-            if value != neighbor[emp][day]
-        ]
-        if choices:
-            neighbor[emp][day] = rng.choice(choices)
-        return neighbor
-
-    # STEP 4: Exchange assignments across two days
-    if len(employees) > 1 and days > 1:
-        emp1, emp2 = rng.sample(employees, 2)
-        day1, day2 = rng.sample(range(days), 2)
-        value11, value21 = neighbor[emp1][day1], neighbor[emp2][day1]
-        value12, value22 = neighbor[emp1][day2], neighbor[emp2][day2]
-
-        valid = (
-            value21 in possible_values(problem_data, emp1, day1)
-            and value11 in possible_values(problem_data, emp2, day1)
-            and value22 in possible_values(problem_data, emp1, day2)
-            and value12 in possible_values(problem_data, emp2, day2)
-        )
-        if valid:
-            neighbor[emp1][day1], neighbor[emp2][day1] = value21, value11
-            neighbor[emp1][day2], neighbor[emp2][day2] = value22, value12
-
-    return neighbor
-
-# STEP 4: Decide whether to accept a candidate schedule
-def acceptance_probability(current_fitness, candidate_fitness, temperature):
-    delta = candidate_fitness - current_fitness
-    if delta <= 0:
-        return 1.0
-    if temperature <= 0:
-        return 0.0
-    exponent = -delta / temperature
-    if exponent < -745:
-        return 0.0
-    return math.exp(exponent)
-
-
-def _perturb(schedule, data, rng, count):
-    result = copy_schedule(schedule)
-    for _ in range(max(0, count)):
-        result = generate_neighbor(result, data, rng)
-    return result
-
-
-# STEP 5: Run one Simulated Annealing search
-def _single_run(problem_data, evaluator, settings, rng, start_schedule=None):
-    temperature = float(settings["initial_temperature"])
-    cooling_rate = float(settings["cooling_rate"])
-    max_iterations = int(settings["iterations"])
-    min_temperature = float(settings["min_temperature"])
-    max_no_improvement = int(settings["max_iterations_without_improvement"])
-
-    current = (copy_schedule(start_schedule) if start_schedule is not None
-               else greedy_schedule(problem_data))
-    current_fitness = evaluator(current, problem_data)
-    initial_fitness = current_fitness
-    best = copy_schedule(current)
-    best_fitness = current_fitness
-    history = [best_fitness]
-    no_improvement = 0
-    completed = 0
-
-    for iteration in range(max_iterations):
-        if temperature < min_temperature:
-            break
-        if max_no_improvement > 0 and no_improvement >= max_no_improvement:
-            break
-
-        candidate = generate_neighbor(current, problem_data, rng)
-        candidate_fitness = evaluator(candidate, problem_data)
-
-        probability = acceptance_probability(
-            current_fitness, candidate_fitness, temperature
-        )
-        if probability >= 1.0 or rng.random() < probability:
-            current = candidate
-            current_fitness = candidate_fitness
-
-        if current_fitness < best_fitness:
-            best = copy_schedule(current)
-            best_fitness = current_fitness
-            no_improvement = 0
-        else:
-            no_improvement += 1
-
-        # STEP 5: Save progress and cool down
-        if (iteration + 1) % 100 == 0:
-            history.append(best_fitness)
-        temperature *= cooling_rate
-        completed = iteration + 1
-
-    if not history or history[-1] != best_fitness:
-        history.append(best_fitness)
-
-    return {
-        "best_schedule": best,
-        "best_fitness": best_fitness,
-        "initial_fitness": initial_fitness,
-        "iterations": completed,
-        "history": history,
-    }
-
-
-# STEP 6: Run all restarts and return the best result
-def run_algorithm(problem_data, fitness_function=None, parameters=None,
-                  random_seed=None):
-    """Run Simulated Annealing and return the project's standard result."""
-    start_time = time.time()
-    rng = random.Random(random_seed)
-    settings = DEFAULT_PARAMETERS.copy()
-    if parameters:
-        settings.update(parameters)
-
-    if float(settings["initial_temperature"]) <= 0:
-        raise ValueError("initial_temperature must be greater than zero")
-    if not 0 < float(settings["cooling_rate"]) < 1:
-        raise ValueError("cooling_rate must be between 0 and 1")
-    if int(settings["iterations"]) < 1:
-        raise ValueError("iterations must be at least 1")
-    if int(settings["restarts"]) < 1:
-        raise ValueError("restarts must be at least 1")
-
-    evaluator = fitness_function or evaluate
-    best_result = None
-    total_iterations = 0
-    all_history = []
-
-    for restart in range(int(settings["restarts"])):
-        # STEP 6: Start a new search from a greedy schedule
-        start_schedule = greedy_schedule(problem_data)
-        if restart > 0:
-            start_schedule = _perturb(
-                start_schedule, problem_data, rng,
-                int(settings["initial_perturbations"] or 8 * restart),
+            indices = tuple(
+                slots[day_index, shift]
+                for day_index, shift in enumerate(row)
+                if (day_index, shift) in slots
             )
 
-        result = _single_run(problem_data, evaluator, settings, rng, start_schedule)
-        total_iterations += result["iterations"]
-        all_history.extend(result["history"])
-        if best_result is None or result["best_fitness"] < best_result["best_fitness"]:
-            best_result = result
+            cost = sum(
+                weight
+                for (request_day, shift), weight in on_requests.items()
+                if row[request_day] != shift
+            )
+
+            cost += sum(
+                weight
+                for (request_day, shift), weight in off_requests.items()
+                if row[request_day] == shift
+            )
+
+            patterns.append((tuple(row), indices, cost))
+            return
+
+        for shift in options[day]:
+            working = shift != OFF
+            previous = row[-1] if row else OFF
+            same = day > 0 and working == (previous != OFF)
+
+            if day > 0 and not same and day - run > 0:
+                minimum = (
+                    rules["min_consecutive"]
+                    if previous != OFF
+                    else rules["min_days_off"]
+                )
+
+                if run < minimum:
+                    continue
+
+            new_run = run + 1 if same else 1
+            new_minutes = minutes
+            new_weekends = worked_weekends
+
+            if working:
+                new_minutes += shifts[shift]["length"]
+
+                if new_minutes > rules["max_minutes"]:
+                    continue
+
+                if counts[shift] >= rules["max_shifts"][shift]:
+                    continue
+
+                if new_run > rules["max_consecutive"]:
+                    continue
+
+                if previous != OFF and shift in shifts[previous]["cannot_follow"]:
+                    continue
+
+                if day % 7 in (5, 6):
+                    new_weekends = worked_weekends | {day // 7}
+
+                    if len(new_weekends) > rules["max_weekends"]:
+                        continue
+
+                counts[shift] += 1
+
+            row.append(shift)
+            visit(day + 1, new_minutes, new_run, new_weekends)
+            row.pop()
+
+            if working:
+                counts[shift] -= 1
+
+    visit(0, 0, 0, set())
+
+    return patterns
+
+
+# STEP 1: Calculate the acceptance probability
+def acceptance_probability(current_fitness, candidate_fitness, temperature):
+    delta = candidate_fitness - current_fitness
+
+    if delta <= 0:
+        return 1.0
+
+    if temperature <= 0:
+        return 0.0
+
+    return math.exp(-delta / temperature)
+
+
+# STEP 2: Prepare patterns and shared data
+def run_algorithm(
+    problem_data,
+    fitness_function=None,
+    parameters=None,
+    random_seed=None,
+):
+    start = time.perf_counter()
+
+    data = problem_data
+    evaluator = fitness_function or evaluate
+
+    settings = DEFAULT_PARAMETERS.copy()
+    settings.update(parameters or {})
+
+    for key in (
+        "initial_temperature",
+        "cooling_rate",
+        "min_temperature",
+    ):
+        settings[key] = float(settings[key])
+
+    for key in (
+        "iterations",
+        "restarts",
+        "max_iterations_without_improvement",
+        "initial_perturbations",
+        "max_patterns",
+    ):
+        settings[key] = int(settings[key])
+
+    if (
+        settings["initial_temperature"] <= 0
+        or not 0 < settings["cooling_rate"] < 1
+    ):
+        raise ValueError("Invalid temperature or cooling rate.")
+
+    if min(
+        settings["iterations"],
+        settings["restarts"],
+        settings["max_patterns"],
+    ) < 1:
+        raise ValueError(
+            "Iterations, restarts and pattern limit must be positive."
+        )
+
+    rng = random.Random(random_seed)
+    np_rng = np.random.default_rng(random_seed)
+
+    staff = list(data["staff"])
+    cover = data["cover"]
+
+    slots = {
+        (day, shift): index
+        for index, (day, shift, _, _, _) in enumerate(cover)
+    }
+
+    pools = [
+        feasible_patterns(
+            data,
+            employee,
+            slots,
+            rng,
+            settings["max_patterns"],
+        )
+        for employee in staff
+    ]
+
+    if not all(pools):
+        raise ValueError("No feasible roster for at least one employee.")
+
+    n = len(staff)
+    matrices = []
+    costs = []
+
+    for pool in pools:
+        matrix = np.zeros(
+            (len(pool), len(cover)),
+            dtype=np.int32,
+        )
+
+        for index, pattern in enumerate(pool):
+            matrix[index, list(pattern[1])] = 1
+
+        matrices.append(matrix)
+        costs.append(
+            np.array(
+                [pattern[2] for pattern in pool],
+                dtype=np.int32,
+            )
+        )
+
+    def decode(solution):
+        return {
+            employee: list(pools[index][solution[index]][0])
+            for index, employee in enumerate(staff)
+        }
+
+    def score(solution):
+        return evaluator(decode(solution), data)
+
+    available = sum(matrix.mean(axis=0) for matrix in matrices)
+
+    pressure = np.array(
+        [
+            int(10 * need / max(0.1, available[index]))
+            for index, (_, _, need, _, _) in enumerate(cover)
+        ],
+        dtype=np.int32,
+    )
+
+    # STEP 3: Generate a neighboring solution
+    def generate_neighbor(solution, indices, initial=False):
+        neighbor = list(solution)
+        coverage = [0] * len(cover)
+        changing = set(indices)
+
+        for index, gene in enumerate(neighbor):
+            if index not in changing:
+                for slot in pools[index][gene][1]:
+                    coverage[slot] += 1
+
+        rng.shuffle(indices)
+
+        for index in indices:
+            values = np.array(
+                [
+                    under if coverage[j] < need else -over
+                    for j, (_, _, need, under, over) in enumerate(cover)
+                ],
+                dtype=np.int32,
+            )
+
+            if rng.random() < 0.4:
+                values += np.where(values > 0, pressure, 0)
+
+            scores = matrices[index] @ values - costs[index]
+
+            if not initial and rng.random() < 0.7:
+                noise_limit = rng.choice([10, 30, 100, 150, 250])
+                scores += np_rng.integers(
+                    0,
+                    noise_limit,
+                    len(pools[index]),
+                    dtype=np.int32,
+                )
+
+            choices = np.flatnonzero(scores == scores.max())
+            gene = int(np_rng.choice(choices))
+            neighbor[index] = gene
+
+            for slot in pools[index][gene][1]:
+                coverage[slot] += 1
+
+        return tuple(neighbor)
+
+    # STEP 4: Initialize the restarts
+    best = None
+    best_fitness = float("inf")
+    initial_fitness = None
+    history = []
+    completed = 0
+
+    for restart in range(settings["restarts"]):
+        current = generate_neighbor(
+            [0] * n,
+            list(range(n)),
+            initial=True,
+        )
+
+        perturbations = (
+            settings["initial_perturbations"] if restart else 0
+        )
+
+        for _ in range(perturbations):
+            current = generate_neighbor(
+                current,
+                rng.sample(range(n), min(3, n)),
+            )
+
+        current_fitness = score(current)
+
+        if initial_fitness is None:
+            initial_fitness = current_fitness
+            history.append(initial_fitness)
+
+        if current_fitness < best_fitness:
+            best = current
+            best_fitness = current_fitness
+
+        temperature = settings["initial_temperature"]
+        no_improvement = 0
+
+        # STEP 5: Run Simulated Annealing
+        for _ in range(settings["iterations"]):
+            if temperature < settings["min_temperature"]:
+                break
+
+            if (
+                settings["max_iterations_without_improvement"] > 0
+                and no_improvement
+                >= settings["max_iterations_without_improvement"]
+            ):
+                break
+
+            changes = min(
+                n,
+                rng.choice([1, 1, 2, 2, 3, 4, 5, 7]),
+            )
+
+            candidate = generate_neighbor(
+                current,
+                rng.sample(range(n), changes),
+            )
+
+            candidate_fitness = score(candidate)
+
+            probability = acceptance_probability(
+                current_fitness,
+                candidate_fitness,
+                temperature,
+            )
+
+            if probability >= 1 or rng.random() < probability:
+                current = candidate
+                current_fitness = candidate_fitness
+
+            if current_fitness < best_fitness:
+                best = current
+                best_fitness = current_fitness
+                no_improvement = 0
+            else:
+                no_improvement += 1
+
+            completed += 1
+
+            if completed % 100 == 0:
+                history.append(best_fitness)
+
+            temperature *= settings["cooling_rate"]
+
+    # STEP 6: Return the best result
+    history.append(best_fitness)
 
     return {
         "algorithm_name": "Simulated Annealing (SA)",
-        "best_schedule": best_result["best_schedule"],
-        "best_fitness": best_result["best_fitness"],
-        "runtime_seconds": time.time() - start_time,
-        "history": all_history,
-        "initial_fitness": best_result["initial_fitness"],
-        "iterations": total_iterations,
+        "best_schedule": decode(best),
+        "best_fitness": best_fitness,
+        "runtime_seconds": time.perf_counter() - start,
+        "history": history,
+        "initial_fitness": initial_fitness,
+        "iterations": completed,
         "parameters": settings.copy(),
     }
 
 
 if __name__ == "__main__":
-    from problem_model import load_problem, print_schedule
-    from fitness_function import evaluate_detailed
-
     data = load_problem()
-    result = run_algorithm(data, random_seed=99)
+    result = run_algorithm(data, random_seed=4)
+
     print("Algorithm:", result["algorithm_name"])
     print("Initial fitness:", result["initial_fitness"])
     print("Best fitness:", result["best_fitness"])
     print("Runtime:", round(result["runtime_seconds"], 3), "seconds")
     print("Iterations:", result["iterations"])
-    print("Details:", evaluate_detailed(result["best_schedule"], data))
+    print(
+        "Details:",
+        evaluate_detailed(result["best_schedule"], data),
+    )
+
     print_schedule(result["best_schedule"])
