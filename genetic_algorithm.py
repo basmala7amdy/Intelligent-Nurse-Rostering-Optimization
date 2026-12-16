@@ -1,482 +1,211 @@
-
 import random
-
-from problem_model import (
-    load_problem,
-    random_schedule,
-    possible_values,
-    copy_schedule,
-    print_schedule,
-    OFF,
-)
-
-from fitness_function import evaluate_detailed
-from baseline import greedy_schedule, can_work
-
-
-# =====================================
-# LOAD PROBLEM
-# =====================================
-
-data = load_problem()
-
-
-# =====================================
-# GA PARAMETERS
-# =====================================
-
-POPULATION_SIZE = 100
-GENERATIONS = 500
-
-CROSSOVER_PROBABILITY = 0.9
-MUTATION_PROBABILITY = 0.01
-
-TOURNAMENT_SIZE = 3
-GREEDY_SEEDS = 15
-
-REPAIR_PROBABILITY = 0.3
-REPAIR_ATTEMPTS = 30
-
-RANDOM_SEED = None
-
-if RANDOM_SEED is not None:
-    random.seed(RANDOM_SEED)
-
-
-# =====================================
-# EVALUATION
-# =====================================
-
-def get_score(chromosome):
-
-    details = evaluate_detailed(chromosome, data)
-
-    return (
-        details["hard_violations"],
-        details["soft_penalty"]
-    )
-
-
-# =====================================
-# INITIAL POPULATION
-# =====================================
-
-def diversify_schedule(schedule, changes=5):
-
-    child = copy_schedule(schedule)
-
-    nurses = list(child.keys())
-
-    for _ in range(changes):
-
-        nurse = random.choice(nurses)
-        day = random.randrange(data["days"])
-
-        values = possible_values(data, nurse, day)
-
-        child[nurse][day] = random.choice(values)
-
-    return child
-
-
-def create_population():
-
-    population = []
-
-    greedy = greedy_schedule(data)
-
-    population.append(copy_schedule(greedy))
-
-    for _ in range(GREEDY_SEEDS - 1):
-
-        population.append(
-            diversify_schedule(greedy, changes=5)
-        )
-
-    while len(population) < POPULATION_SIZE:
-
-        population.append(random_schedule(data))
-
-    return population
-
-
-# =====================================
-# TOURNAMENT SELECTION
-# =====================================
-
-def tournament_selection(population, scores):
-
-    candidates = random.sample(
-        range(len(population)),
-        min(TOURNAMENT_SIZE, len(population))
-    )
-
-    winner = min(
-        candidates,
-        key=lambda i: scores[i]
-    )
-
-    return population[winner]
-
-
-# =====================================
-# CROSSOVER
-# =====================================
-
-def crossover(parent1, parent2):
-
-    child1 = copy_schedule(parent1)
-    child2 = copy_schedule(parent2)
-
-    if random.random() < CROSSOVER_PROBABILITY:
-
-        for nurse in parent1:
-
-            if random.random() < 0.5:
-
-                child1[nurse] = parent2[nurse][:]
-                child2[nurse] = parent1[nurse][:]
-
-    return child1, child2
-
-
-# =====================================
-# COVERAGE IMPROVEMENT
-# =====================================
-
-def improve_coverage(chromosome):
-
-    coverage = list(data["cover"])
-    random.shuffle(coverage)
-
-    for day, shift, need, w_under, w_over in coverage:
-
-        working = sum(
-            1
-            for nurse in chromosome
-            if chromosome[nurse][day] == shift
-        )
-
-        deficit = need - working
-
-        if deficit <= 0:
-            continue
-
-        candidates = []
-
-        for nurse in chromosome:
-
-            if can_work(data, chromosome, nurse, day, shift):
-
-                candidates.append(nurse)
-
-        random.shuffle(candidates)
-
-        candidates.sort(
-            key=lambda nurse: sum(
-                data["shifts"][s]["length"]
-                for s in chromosome[nurse]
-                if s != OFF
-            )
-        )
-
-        for nurse in candidates[:deficit]:
-
-            chromosome[nurse][day] = shift
-
-    return chromosome
-
-
-# =====================================
-# SMART COVERAGE REPAIR
-# =====================================
-
-def smart_coverage_repair(
-    chromosome,
-    max_attempts=REPAIR_ATTEMPTS
-):
-
-    best = copy_schedule(chromosome)
-    best_score = get_score(best)
-
-    coverage = list(data["cover"])
-    random.shuffle(coverage)
-
-    for day, shift, need, w_under, w_over in coverage:
-
-        for _ in range(max_attempts):
-
-            current_working = sum(
-                1
-                for nurse in best
-                if best[nurse][day] == shift
-            )
-
-            if current_working >= need:
-                break
-
-            candidates = []
-
-            for nurse in best:
-
-                old_shift = best[nurse][day]
-
-                if old_shift == shift:
+import time
+import numpy as np
+from problem_model import OFF, possible_values, load_problem, print_schedule
+from fitness_function import evaluate, evaluate_detailed
+
+def feasible_patterns(data, emp, slots, rng, limit):
+    rules = data["staff"][emp]
+    days, shifts = data["days"], data["shifts"]
+    options = [possible_values(data, emp, d) for d in range(days)]
+    for values in options:
+        rng.shuffle(values)
+    on, off = {}, {}
+    for requests, target in ((data["on_requests"], on), (data["off_requests"], off)):
+        for e, d, s, w in requests:
+            if e == emp:
+                target[d, s] = target.get((d, s), 0) + w
+    max_length = max(s["length"] for s in shifts.values())
+    counts = dict.fromkeys(shifts, 0)
+    row, patterns = [], []
+
+    def visit(day, minutes, run, worked_weekends):
+        if len(patterns) >= limit or minutes + (days - day) * max_length < rules["min_minutes"]:
+            return
+        if day == days:
+            indices = tuple(slots[d, s] for d, s in enumerate(row) if (d, s) in slots)
+            cost = sum(w for (d, s), w in on.items() if row[d] != s)
+            cost += sum(w for (d, s), w in off.items() if row[d] == s)
+            patterns.append((tuple(row), indices, cost))
+            return
+        for shift in options[day]:
+            working = shift != OFF
+            previous = row[-1] if row else OFF
+            same = day > 0 and working == (previous != OFF)
+            if day > 0 and not same and day - run > 0:
+                minimum = rules["min_consecutive"] if previous != OFF else rules["min_days_off"]
+                if run < minimum:
                     continue
-
-                if day in data["days_off"].get(nurse, []):
+            new_run = run + 1 if same else 1
+            new_minutes, new_weekends = minutes, worked_weekends
+            if working:
+                new_minutes += shifts[shift]["length"]
+                if new_minutes > rules["max_minutes"] or counts[shift] >= rules["max_shifts"][shift]:
                     continue
-
-                if shift not in possible_values(data, nurse, day):
+                if new_run > rules["max_consecutive"]:
                     continue
+                if previous != OFF and shift in shifts[previous]["cannot_follow"]:
+                    continue
+                if day % 7 in (5, 6):
+                    new_weekends |= 1 << (day // 7)
+                    if new_weekends.bit_count() > rules["max_weekends"]:
+                        continue
+                counts[shift] += 1
+            row.append(shift)
+            visit(day + 1, new_minutes, new_run, new_weekends)
+            row.pop()
+            if working:
+                counts[shift] -= 1
+    visit(0, 0, 0, 0)
+    return patterns
 
-                candidate = copy_schedule(best)
+def run_algorithm(problem_data, fitness_function=None, parameters=None, random_seed=None):
+    start = time.perf_counter()
+    data = problem_data
+    fitness_function = fitness_function or evaluate
+    p = parameters or {}
+    rng = random.Random(random_seed)
+    np_rng = np.random.default_rng(random_seed)
+    population_size = p.get("population_size", 30)
+    generations = p.get("generations", 900)
+    crossover_rate = p.get("crossover_probability", 0.65)
+    mutation_rate = p.get("mutation_probability", 1.0)
+    tournament_size = p.get("tournament_size", 3)
+    max_patterns = p.get("max_patterns", 50000)
+    staff, cover = list(data["staff"]), data["cover"]
+    slots = {(day, shift): i for i, (day, shift, _, _, _) in enumerate(cover)}
+    pools = [feasible_patterns(data, emp, slots, rng, max_patterns) for emp in staff]
+    if not all(pools):
+        raise ValueError("No feasible roster for at least one employee.")
+    n = len(staff)
+    matrices, costs = [], []
+    for pool in pools:
+        matrix = np.zeros((len(pool), len(cover)), dtype=np.int32)
+        for i, pattern in enumerate(pool):
+            matrix[i, list(pattern[1])] = 1
+        matrices.append(matrix)
+        costs.append(np.array([pattern[2] for pattern in pool], dtype=np.int32))
+    available = sum(matrix.mean(axis=0) for matrix in matrices)
+    pressure = np.array([
+        int(10 * need / max(0.1, available[j]))
+        for j, (_, _, need, _, _) in enumerate(cover)
+    ], dtype=np.int32)
 
-                candidate[nurse][day] = shift
+    def decode(chromosome):
+        return {emp: list(pools[i][chromosome[i]][0]) for i, emp in enumerate(staff)}
 
-                candidate_score = get_score(candidate)
+    def score(chromosome):
+        return fitness_function(decode(chromosome), data)
 
-                if candidate_score < best_score:
+    def coverage_values(coverage):
+        return np.array([
+            under if coverage[j] < need else -over
+            for j, (_, _, need, under, over) in enumerate(cover)
+        ], dtype=np.int32)
 
-                    candidates.append(
-                        (candidate_score, candidate)
-                    )
+    def top_candidates(scores, current):
+        k = min(100, len(scores))
+        noisy = scores * 10 + np_rng.integers(0, 10, len(scores), dtype=np.int32)
+        return np.unique(np.append(np.argpartition(noisy, -k)[-k:], current))
 
-            if not candidates:
-                break
+    def mutate_pair(chromosome, a, b, coverage):
+        values = coverage_values(coverage)
+        overlap = np.array([
+            under + over if coverage[j] == need - 1 else 0
+            for j, (_, _, need, under, over) in enumerate(cover)
+        ], dtype=np.int32)
+        scores_a = matrices[a] @ values - costs[a]
+        scores_b = matrices[b] @ values - costs[b]
+        choices_a = top_candidates(scores_a, chromosome[a])
+        choices_b = top_candidates(scores_b, chromosome[b])
+        combined = (
+            scores_a[choices_a, None] + scores_b[choices_b][None, :]
+            - (matrices[a][choices_a] * overlap) @ matrices[b][choices_b].T
+        )
+        best_pairs = np.flatnonzero(combined.ravel() == combined.max())
+        x, y = np.unravel_index(np_rng.choice(best_pairs), combined.shape)
+        chromosome[a] = int(choices_a[x])
+        chromosome[b] = int(choices_b[y])
+        return tuple(chromosome)
 
-            candidates.sort(
-                key=lambda item: item[0]
-            )
-
-            best_score, best = candidates[0]
-
-    return best
-
-
-# =====================================
-# MUTATION
-# =====================================
-
-def mutation(chromosome):
-
-    # Random gene mutation.
-    for nurse in chromosome:
-
-        for day in range(data["days"]):
-
-            if random.random() < MUTATION_PROBABILITY:
-
-                values = possible_values(
-                    data,
-                    nurse,
-                    day
+    def mutate(chromosome, indices, initial=False):
+        coverage = [0] * len(cover)
+        changing = set(indices)
+        for i, gene in enumerate(chromosome):
+            if i not in changing:
+                for j in pools[i][gene][1]:
+                    coverage[j] += 1
+        if len(indices) == 2:
+            return mutate_pair(chromosome, *indices, coverage)
+        rng.shuffle(indices)
+        for i in indices:
+            values = coverage_values(coverage)
+            if rng.random() < 0.4:
+                values += np.where(values > 0, pressure, 0)
+            scores = matrices[i] @ values - costs[i]
+            if not initial and rng.random() < 0.4:
+                scores += np_rng.integers(
+                    0, rng.choice([10, 30, 100, 150]), len(pools[i]), dtype=np.int32
                 )
+            choices = np.flatnonzero(scores == scores.max())
+            gene = int(np_rng.choice(choices))
+            chromosome[i] = gene
+            for j in pools[i][gene][1]:
+                coverage[j] += 1
+        return tuple(chromosome)
 
-                chromosome[nurse][day] = random.choice(values)
+    def initialize():
+        chromosome = [rng.randrange(len(pool)) for pool in pools]
+        return mutate(chromosome, list(range(n)), initial=True)
+    population = sorted((score(c), c) for c in (initialize() for _ in range(population_size)))
+    best_fitness, best = population[0]
+    history = []
 
-    # Try to improve coverage.
-    if random.random() < 0.5:
+    def tournament_selection():
+        return min(rng.sample(population, min(tournament_size, len(population))))[1]
 
-        chromosome = improve_coverage(chromosome)
-
-    # Apply smart repair occasionally.
-    if random.random() < REPAIR_PROBABILITY:
-
-        chromosome = smart_coverage_repair(chromosome)
-
-    return chromosome
-
-
-# =====================================
-# CREATE NEW POPULATION
-# =====================================
-
-def create_new_population(
-    population,
-    scores,
-    best
-):
-
-    new_population = [
-        copy_schedule(best)
-    ]
-
-    while len(new_population) < POPULATION_SIZE:
-
-        parent1 = tournament_selection(
-            population,
-            scores
-        )
-
-        parent2 = tournament_selection(
-            population,
-            scores
-        )
-
-        child1, child2 = crossover(
-            parent1,
-            parent2
-        )
-
-        child1 = mutation(child1)
-        child2 = mutation(child2)
-
-        new_population.append(child1)
-
-        if len(new_population) < POPULATION_SIZE:
-
-            new_population.append(child2)
-
-    return new_population
-
-
-# =====================================
-# MAIN GENETIC ALGORITHM
-# =====================================
+    def crossover(parent1, parent2):
+        child = list(parent1)
+        if rng.random() < crossover_rate:
+            for i in rng.sample(range(n), min(n, rng.choice([1, 2, 3, 4]))):
+                child[i] = parent2[i]
+        return child
+    for _ in range(generations):
+        for child_index in range(population_size):
+            if child_index == 0:
+                child = initialize()
+            else:
+                child = crossover(tournament_selection(), tournament_selection())
+                if rng.random() < mutation_rate:
+                    changes = min(n, rng.choice([1, 2, 2, 2, 3, 3, 4, 5, 7]))
+                    child = mutate(child, rng.sample(range(n), changes))
+                else:
+                    child = tuple(child)
+            fitness = score(child)
+            if fitness < best_fitness:
+                best_fitness, best = fitness, child
+            if child not in {c for _, c in population} and fitness <= population[-1][0]:
+                population.append((fitness, child))
+                population.sort()
+                population.pop()
+        history.append(best_fitness)
+    return {
+        "algorithm_name": "GA",
+        "best_schedule": decode(best),
+        "best_fitness": best_fitness,
+        "runtime_seconds": time.perf_counter() - start,
+        "history": history
+    }
 
 def run_genetic_algorithm():
-
-    population = create_population()
-
-    best = None
-    best_score = None
-
-    best_feasible = None
-    best_feasible_soft = float("inf")
-
-    for generation in range(GENERATIONS):
-
-        scores = [
-            get_score(chromosome)
-            for chromosome in population
-        ]
-
-        # Update best feasible archive.
-        for chromosome, score in zip(population, scores):
-
-            hard, soft = score
-
-            if hard == 0 and soft < best_feasible_soft:
-
-                best_feasible = copy_schedule(chromosome)
-                best_feasible_soft = soft
-
-        # Find current best solution.
-        current_index = min(
-            range(len(scores)),
-            key=lambda i: scores[i]
-        )
-
-        current_best = population[current_index]
-        current_score = scores[current_index]
-
-        if best is None or current_score < best_score:
-
-            best = copy_schedule(current_best)
-            best_score = current_score
-
-        if generation % 50 == 0:
-
-            print(
-                f"Generation: {generation} | "
-                f"Hard: {best_score[0]} | "
-                f"Soft: {best_score[1]} | "
-                f"Best feasible: {best_feasible_soft}"
-            )
-
-        # Preserve the best feasible solution.
-        elite = (
-            best_feasible
-            if best_feasible is not None
-            else best
-        )
-
-        population = create_new_population(
-            population,
-            scores,
-            elite
-        )
-
-    if best_feasible is not None:
-        return best_feasible
-
-    return best
-
-
-# =====================================
-# COVERAGE REPORT
-# =====================================
-
-def print_coverage_report(schedule):
-
-    print("\n========== COVERAGE REPORT ==========")
-
-    total_under = 0
-    total_over = 0
-
-    for day, shift, need, w_under, w_over in data["cover"]:
-
-        working = sum(
-            1
-            for nurse in schedule
-            if schedule[nurse][day] == shift
-        )
-
-        shortage = max(0, need - working)
-        excess = max(0, working - need)
-
-        under_penalty = shortage * w_under
-        over_penalty = excess * w_over
-
-        total_under += under_penalty
-        total_over += over_penalty
-
-        if shortage > 0 or excess > 0:
-
-            print(
-                f"Day {day:2} | Shift {shift} | "
-                f"Required: {need} | "
-                f"Assigned: {working} | "
-                f"Shortage: {shortage} | "
-                f"Excess: {excess} | "
-                f"Penalty: {under_penalty + over_penalty}"
-            )
-
-    print("-------------------------------------")
-    print("Total Coverage Under:", total_under)
-    print("Total Coverage Over :", total_over)
-
-
-# =====================================
-# FINAL RESULT
-# =====================================
+    return run_algorithm(load_problem(), random_seed=9)["best_schedule"]
 
 if __name__ == "__main__":
-
-    best = run_genetic_algorithm()
-
-    details = evaluate_detailed(best, data)
-
-    print("\n========== FINAL RESULT ==========")
-
-    print_schedule(best)
-
-    print("\nFitness        :", details["fitness"])
-    print("Feasible       :", details["feasible"])
-    print("Soft penalty   :", details["soft_penalty"])
-    print("Hard violations:", details["hard_violations"])
-
-    print("\nSoft Penalty Breakdown:")
-
-    for name, value in details["soft"].items():
-
-        print(f"{name}: {value}")
-
-    print("\nHard Violations Breakdown:")
-
-    for name, value in details["hard"].items():
-
-        print(f"{name}: {value}")
-
-    print_coverage_report(best)
+    data = load_problem()
+    result = run_algorithm(data, random_seed=9)
+    print("Algorithm:", result["algorithm_name"])
+    print("Best Fitness:", result["best_fitness"])
+    print("Runtime:", result["runtime_seconds"])
+    print_schedule(result["best_schedule"])
+    for key, value in evaluate_detailed(result["best_schedule"], data).items():
+        print(key, ":", value)
