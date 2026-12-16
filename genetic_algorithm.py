@@ -4,6 +4,13 @@ import numpy as np
 from problem_model import OFF, possible_values, load_problem, print_schedule
 from fitness_function import evaluate, evaluate_detailed
 
+POPULATION_SIZE = 30
+GENERATIONS = 900
+CROSSOVER_PROBABILITY = 0.65
+MUTATION_PROBABILITY = 1.0
+TOURNAMENT_SIZE = 3
+MAX_PATTERNS = 50000
+
 def feasible_patterns(data, emp, slots, rng, limit):
     rules = data["staff"][emp]
     days, shifts = data["days"], data["shifts"]
