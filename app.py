@@ -10,6 +10,10 @@ from experiment_runner import (
     read_runs, checked_runs, summarize_runs, missing_seeds
 )
 from problem_model import load_problem
+from parameter_tuning import (
+    TUNING_CANDIDATES, run_parameter_tuning, append_tuning_results,
+    append_tuning_runs
+)
 
 RUNS_FILE = Path(__file__).resolve().parent / "runs.csv"
 BEST_KNOWN = 828
@@ -307,9 +311,10 @@ cards([
     ("Best known", BEST_KNOWN, "benchmark reference")
 ])
 
-run_tab, compare_tab, about_tab = st.tabs([
+run_tab, compare_tab, tuning_tab, about_tab = st.tabs([
     "🗓️ Schedule",
     "📊 Comparison",
+    "🎛️ Parameter Tuning",
     "ℹ️ About the data"
 ])
 
@@ -383,6 +388,13 @@ with run_tab:
                 "this run"
             )
         ])
+
+        st.markdown("#### Search diversity")
+        diversity_left, diversity_middle, diversity_right = st.columns(3)
+        diversity_left.metric("Diversity score", f"{result.get('diversity_score', 0.0):.3f}")
+        diversity_middle.metric("Unique solutions", result.get("unique_solutions", 0))
+        diversity_right.metric("Solutions sampled", result.get("diversity_samples", 0))
+        st.caption("Diversity is the mean normalized Hamming distance between unique solutions sampled by the algorithm. Higher values indicate more varied schedules; it is a diagnostic, not a fitness score.")
 
         html(roster_table(result["best_schedule"], data))
 
@@ -601,6 +613,141 @@ with compare_tab:
                 pd.DataFrame(rows).drop(columns="schedule"),
                 hide_index=True
             )
+
+
+with tuning_tab:
+    st.subheader("Automatic Parameter Tuning")
+    st.write(
+        "The app tests several values for one parameter while keeping the "
+        "other settings fixed. Every candidate uses the same random seeds, "
+        "so the comparison is fair. Original benchmark results are not changed."
+    )
+
+    tuning_algorithm = st.selectbox(
+        "Algorithm to tune",
+        ["GA", "SA", "ACO", "PSO"],
+        format_func=NAMES.get,
+        key="tuning_algorithm",
+    )
+    available_parameters = TUNING_CANDIDATES[tuning_algorithm]
+    tuning_parameter = st.selectbox(
+        "Parameter to tune",
+        list(available_parameters),
+        format_func=lambda key: key.replace("_", " ").title(),
+        key=f"tuning_parameter_{tuning_algorithm}",
+    )
+    candidate_defaults = available_parameters[tuning_parameter]
+    selected_candidates = st.multiselect(
+        "Candidate values to test",
+        options=candidate_defaults,
+        default=candidate_defaults,
+        key=f"tuning_candidates_{tuning_algorithm}_{tuning_parameter}",
+        help="Choose at least two values to compare. These are proposed test values, not pre-measured results.",
+    )
+
+    tune_left, tune_middle, tune_right = st.columns(3)
+    with tune_left:
+        tuning_runs = st.number_input(
+            "Runs per candidate", min_value=1, max_value=10, value=3, step=1,
+            help="Use the same seed set for every candidate. More runs give a more reliable comparison.",
+        )
+    with tune_middle:
+        seed_start = st.number_input(
+            "Starting random seed", min_value=0, value=101, step=1,
+        )
+    with tune_right:
+        st.metric("Configurations", len(selected_candidates))
+
+    st.info(
+        "Selection rule: highest feasible-run rate first, then lowest mean "
+        "fitness, then lowest mean runtime. Tune one parameter at a time."
+    )
+
+    run_tuning = st.button(
+        "▶ Run Automatic Tuning",
+        type="primary",
+        disabled=len(selected_candidates) < 2,
+        key="run_automatic_tuning",
+    )
+    if len(selected_candidates) < 2:
+        st.caption("Select at least two candidate values to start a comparison.")
+
+    if run_tuning:
+        progress = st.progress(0.0)
+        status = st.empty()
+
+        def update_tuning_progress(fraction, candidate, seed_value, done, total):
+            progress.progress(min(float(fraction), 1.0))
+            status.caption(
+                f"Testing {tuning_parameter} = {candidate} · "
+                f"seed {seed_value} · experiment {done}/{total}"
+            )
+
+        try:
+            with st.spinner("Running controlled experiments. This may take some time..."):
+                tuning_summary, tuning_raw, tuning_winner = run_parameter_tuning(
+                    data=data,
+                    algorithm=tuning_algorithm,
+                    parameter=tuning_parameter,
+                    candidate_values=selected_candidates,
+                    runs=int(tuning_runs),
+                    seed_start=int(seed_start),
+                    base_parameters=DEFAULT_PARAMETERS[tuning_algorithm].copy(),
+                    progress_callback=update_tuning_progress,
+                )
+            append_tuning_results(tuning_summary)
+            append_tuning_runs(tuning_raw)
+            st.session_state["parameter_tuning_summary"] = tuning_summary
+            st.session_state["parameter_tuning_raw"] = tuning_raw
+            st.session_state["parameter_tuning_winner"] = tuning_winner
+            st.session_state["parameter_tuning_context"] = (
+                tuning_algorithm, tuning_parameter
+            )
+            status.success("Tuning experiments completed and saved to tuning_results.csv and tuning_runs.csv.")
+        except Exception as error:
+            status.empty()
+            st.error(f"Automatic tuning failed: {error}")
+
+    saved_context = st.session_state.get("parameter_tuning_context")
+    if saved_context == (tuning_algorithm, tuning_parameter):
+        tuning_summary = st.session_state["parameter_tuning_summary"]
+        tuning_winner = st.session_state["parameter_tuning_winner"]
+        st.markdown("#### Tuning results")
+        display_summary = pd.DataFrame(tuning_summary).rename(columns={
+            "candidate_value": "Candidate value",
+            "feasible_runs": "Feasible runs",
+            "feasible_rate": "Feasible rate",
+            "best_fitness": "Best fitness",
+            "mean_fitness": "Mean fitness",
+            "std_fitness": "Std deviation",
+            "mean_runtime_seconds": "Mean runtime (s)",
+            "mean_diversity_score": "Mean diversity",
+            "mean_unique_solutions": "Mean unique solutions",
+            "seed_start": "First seed",
+            "seed_end": "Last seed",
+        })
+        st.dataframe(display_summary, hide_index=True, use_container_width=True)
+        st.success(
+            f"Recommended setting: {tuning_parameter} = "
+            f"{tuning_winner['candidate_value']} · "
+            f"Feasible: {tuning_winner['feasible_runs']}/"
+            f"{tuning_winner['runs']} · Mean fitness: "
+            f"{tuning_winner['mean_fitness']:.2f}"
+        )
+        st.caption(
+            "This recommendation is based only on the tested values and seeds. "
+            "For the final benchmark, rerun the selected settings with the same "
+            "larger seed count for every algorithm."
+        )
+        raw_frame = pd.DataFrame(st.session_state["parameter_tuning_raw"])
+        st.download_button(
+            "⬇ Download individual tuning runs (CSV)",
+            raw_frame.to_csv(index=False),
+            f"tuning_{tuning_algorithm}_{tuning_parameter}.csv",
+            "text/csv",
+        )
+    else:
+        st.caption("Run a tuning experiment to see the comparison and recommended value here.")
 
 
 with about_tab:
